@@ -28,6 +28,39 @@ pub struct Document<'input> {
     // Keyed by the element that uses a reference rather than the one that sets it, so that an
     // inherited reference stays valid outside the cycle it closes.
     circular_references: HashSet<(NodeId, AId)>,
+    /// What this tree is charged to, while it lives.
+    budget: Option<std::sync::Arc<crate::Budget>>,
+    /// Bytes charged to `budget`, and bytes held outside `nodes` and `attrs` (text, owned
+    /// attribute values).
+    charged: u64,
+    extra: u64,
+}
+
+impl Document<'_> {
+    /// Charges what the tree grew by since the last call; `false` past the budget.
+    fn charge(&mut self) -> bool {
+        let Some(budget) = &self.budget else {
+            return true;
+        };
+        // Three times the vectors' capacity: growing one holds the old buffer and one of
+        // twice its size at once.
+        let held = 3
+            * (self.nodes.capacity() * std::mem::size_of::<NodeData>()
+                + self.attrs.capacity() * std::mem::size_of::<Attribute>()) as u64
+            + self.extra;
+
+        let delta = held.saturating_sub(self.charged);
+        self.charged = held.max(self.charged);
+        budget.charge(0, delta)
+    }
+}
+
+impl Drop for Document<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.refund(self.charged);
+        }
+    }
 }
 
 impl<'input> Document<'input> {

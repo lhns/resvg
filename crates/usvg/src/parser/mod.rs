@@ -1,6 +1,7 @@
 // Copyright 2018 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+mod budget;
 mod clippath;
 mod converter;
 mod filter;
@@ -18,6 +19,7 @@ mod use_node;
 
 #[cfg(feature = "text")]
 mod text;
+pub use budget::Budget;
 #[cfg(feature = "text")]
 pub(crate) use converter::Cache;
 pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
@@ -38,6 +40,8 @@ pub enum Error {
     MalformedGZip,
 
     /// We do not allow SVG with more than 1_000_000 elements for security reasons.
+    ///
+    /// Also: the conversion passed [`Options::budget`].
     ElementsLimitReached,
 
     /// SVG doesn't have a valid size.
@@ -106,7 +110,10 @@ impl crate::Tree {
         if data.starts_with(&[0x1f, 0x8b]) {
             #[cfg(feature = "svgz")]
             {
-                let data = decompress_svgz(data)?;
+                let data = match &opt.budget {
+                    Some(budget) => decompress_svgz_within(data, budget)?,
+                    None => decompress_svgz(data)?,
+                };
                 let text = std::str::from_utf8(&data).map_err(|_| Error::NotAnUtf8Str)?;
                 Self::from_str(text, opt)
             }
@@ -150,6 +157,8 @@ impl crate::Tree {
                 }),
             },
             max_depth: opt.max_depth,
+            // One budget for the document and the images in it.
+            budget: opt.budget.clone(),
             ..Options::default()
         };
 
@@ -163,12 +172,25 @@ impl crate::Tree {
             ..Default::default()
         };
 
+        // The XML tree, charged while it is held: up to this many bytes per byte of source.
+        const XML_BYTE: u64 = 16;
+        let xml_bytes = XML_BYTE.saturating_mul(text.len() as u64);
+        if let Some(budget) = &opt.budget {
+            if !budget.charge(0, xml_bytes) {
+                return Err(Error::ElementsLimitReached);
+            }
+        }
+
         // The XML document is no longer needed once `svgtree` is built, so drop it
         // before the conversion to lower the peak memory usage.
         let doc = {
             let xml = roxmltree::Document::parse_with_options(text, xml_opt)
-                .map_err(Error::ParsingFailed)?;
-            svgtree::Document::parse_tree(&xml, opt.style_sheet.as_deref(), opt.max_depth)?
+                .map_err(Error::ParsingFailed);
+            let doc = xml.and_then(|xml| parse_svgtree(&xml, opt));
+            if let Some(budget) = &opt.budget {
+                budget.refund(xml_bytes);
+            }
+            doc?
         };
 
         self::converter::convert_doc(&doc, opt)
@@ -176,9 +198,29 @@ impl crate::Tree {
 
     /// Parses `Tree` from `roxmltree::Document`.
     pub fn from_xmltree(doc: &roxmltree::Document, opt: &Options) -> Result<Self, Error> {
-        let doc = svgtree::Document::parse_tree(doc, opt.style_sheet.as_deref(), opt.max_depth)?;
+        let doc = parse_svgtree(doc, opt)?;
         self::converter::convert_doc(&doc, opt)
     }
+}
+
+/// The `svgtree` of `xml`, charged to the budget while it is held.
+fn parse_svgtree<'input>(
+    xml: &roxmltree::Document<'input>,
+    opt: &'input Options,
+) -> Result<svgtree::Document<'input>, Error> {
+    svgtree::Document::parse_tree(
+        xml,
+        opt.style_sheet.as_deref(),
+        opt.max_depth,
+        opt.budget.clone(),
+    )
+    .map_err(|e| {
+        if opt.budget.as_ref().is_some_and(|b| b.exceeded()) {
+            Error::ElementsLimitReached
+        } else {
+            Error::ParsingFailed(e)
+        }
+    })
 }
 
 /// Decompresses an SVGZ file.
@@ -191,6 +233,24 @@ pub fn decompress_svgz(data: &[u8]) -> Result<Vec<u8>, Error> {
     decoder
         .read_to_end(&mut decoded)
         .map_err(|_| Error::MalformedGZip)?;
+    Ok(decoded)
+}
+
+/// Decompresses an SVGZ file within what is left of `budget`; past it, the budget is spent.
+#[cfg(feature = "svgz")]
+fn decompress_svgz_within(data: &[u8], budget: &Budget) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+
+    let max = budget.remaining_bytes();
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(data)
+        .take(max.saturating_add(1))
+        .read_to_end(&mut decoded)
+        .map_err(|_| Error::MalformedGZip)?;
+    if decoded.len() as u64 > max {
+        budget.charge(0, decoded.len() as u64);
+        return Err(Error::ElementsLimitReached);
+    }
     Ok(decoded)
 }
 

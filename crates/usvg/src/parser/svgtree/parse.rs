@@ -19,11 +19,15 @@ impl<'input> Document<'input> {
         xml: &roxmltree::Document<'input>,
         injected_stylesheet: Option<&'input str>,
         max_depth: u32,
+        budget: Option<std::sync::Arc<crate::Budget>>,
     ) -> Result<Document<'input>, Error> {
-        parse(xml, injected_stylesheet, max_depth)
+        parse(xml, injected_stylesheet, max_depth, budget)
     }
 
     pub(crate) fn append(&mut self, parent_id: NodeId, kind: NodeKind) -> NodeId {
+        if let NodeKind::Text(text) = &kind {
+            self.extra += text.len() as u64;
+        }
         let new_child_id = NodeId::from(self.nodes.len());
         self.nodes.push(NodeData {
             parent: Some(parent_id),
@@ -55,6 +59,9 @@ impl<'input> Document<'input> {
         value: roxmltree::StringStorage<'input>,
         important: bool,
     ) {
+        if let roxmltree::StringStorage::Owned(s) = &value {
+            self.extra += s.len() as u64;
+        }
         self.attrs.push(Attribute {
             name,
             value,
@@ -67,12 +74,16 @@ fn parse<'input>(
     xml: &roxmltree::Document<'input>,
     injected_stylesheet: Option<&'input str>,
     max_depth: u32,
+    budget: Option<std::sync::Arc<crate::Budget>>,
 ) -> Result<Document<'input>, Error> {
     let mut doc = Document {
         nodes: Vec::new(),
         attrs: Vec::new(),
         links: HashMap::new(),
         circular_references: HashSet::new(),
+        budget,
+        charged: 0,
+        extra: 0,
     };
 
     // build a map of id -> node for resolve_href
@@ -376,7 +387,7 @@ pub(crate) fn parse_svg_element<'input>(
         }
     }
 
-    if doc.nodes.len() > 1_000_000 {
+    if doc.nodes.len() > 1_000_000 || !doc.charge() {
         return Err(Error::NodesLimitReached);
     }
 

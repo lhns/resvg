@@ -45,6 +45,9 @@ pub struct Cache<'a> {
     pub filters: HashMap<String, Arc<filter::Filter>>,
     pub paint: HashMap<String, Paint>,
 
+    /// The conversion's budget (`Options::budget`).
+    pub(crate) budget: Option<Arc<crate::Budget>>,
+
     /// Generated IDs must not collide with the IDs of this document's elements.
     svg_doc: &'a svgtree::Document<'a>,
 
@@ -63,6 +66,7 @@ impl<'a> Cache<'a> {
     pub(crate) fn new(
         svg_doc: &'a svgtree::Document<'a>,
         #[cfg(feature = "text")] fontdb: Arc<Database>,
+        budget: Option<Arc<crate::Budget>>,
     ) -> Self {
         Self {
             #[cfg(feature = "text")]
@@ -72,6 +76,7 @@ impl<'a> Cache<'a> {
             masks: HashMap::new(),
             filters: HashMap::new(),
             paint: HashMap::new(),
+            budget,
 
             svg_doc,
             linear_gradient_index: 0,
@@ -82,6 +87,33 @@ impl<'a> Cache<'a> {
             mask_index: 0,
             filter_index: 0,
             image_index: 0,
+        }
+    }
+
+    /// Adds `node` to `parent`, charged to the budget.
+    pub(crate) fn push(&self, parent: &mut Group, node: Node) {
+        if let Some(budget) = &self.budget {
+            budget.charge_node(&node);
+        }
+        parent.children.push(node);
+    }
+
+    /// Whether the budget is spent: the conversion stops and fails.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget.as_ref().is_some_and(|b| b.exceeded())
+    }
+
+    /// Charges `bytes` built outside `push`.
+    pub(crate) fn charge(&self, bytes: usize) {
+        if let Some(budget) = &self.budget {
+            budget.charge(0, bytes as u64);
+        }
+    }
+
+    /// Charges a group built outside `push`, with its children.
+    pub(crate) fn charge_tree(&self, group: &Group) {
+        if let Some(budget) = &self.budget {
+            budget.charge_tree(group);
         }
     }
 
@@ -336,6 +368,7 @@ pub(crate) fn convert_doc(svg_doc: &svgtree::Document, opt: &Options) -> Result<
         svg_doc,
         #[cfg(feature = "text")]
         opt.fontdb.clone(),
+        opt.budget.clone(),
     );
 
     // The root transform wraps the viewBox mapping, so its origin is resolved
@@ -353,14 +386,17 @@ pub(crate) fn convert_doc(svg_doc: &svgtree::Document, opt: &Options) -> Result<
 
         if let Some(background_color) = background_color {
             if let Some(path) = background_path(background_color, view_box.rect.to_rect()) {
-                g.children.push(Node::Path(Box::new(path)));
+                cache.push(&mut g, Node::Path(Box::new(path)));
             }
         }
 
         g.transform = root_ts;
         g.abs_transform = root_ts;
         convert_children(svg_doc.root(), &state, &mut cache, &mut g);
-        tree.root.children.push(Node::Group(Box::new(g)));
+        cache.push(&mut tree.root, Node::Group(Box::new(g)));
+    }
+    if cache.over_budget() {
+        return Err(Error::ElementsLimitReached);
     }
 
     // Clear cache to make sure that all `Arc<T>` objects have a single strong reference.
@@ -392,6 +428,9 @@ pub(crate) fn convert_doc(svg_doc: &svgtree::Document, opt: &Options) -> Result<
         calculate_svg_bbox(&mut tree);
     }
 
+    if opt.budget.as_ref().is_some_and(|b| b.exceeded()) {
+        return Err(Error::ElementsLimitReached);
+    }
     Ok(tree)
 }
 
@@ -516,6 +555,9 @@ pub(crate) fn convert_children(
 
 #[inline(never)]
 pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, parent: &mut Group) {
+    if cache.over_budget() {
+        return;
+    }
     let tag_name = match node.tag_name() {
         Some(v) => v,
         None => return,
@@ -554,7 +596,7 @@ pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, p
     if let Some(g) = convert_group(node, state, false, cache, parent, &|cache, g| {
         convert_element_impl(tag_name, node, state, cache, g);
     }) {
-        parent.children.push(Node::Group(Box::new(g)));
+        cache.push(parent, Node::Group(Box::new(g)));
     }
 }
 
@@ -612,6 +654,9 @@ pub(crate) fn convert_clip_path_elements(
     parent: &mut Group,
 ) {
     for node in clip_node.children() {
+        if cache.over_budget() {
+            return;
+        }
         let tag_name = match node.tag_name() {
             Some(v) => v,
             None => continue,
@@ -633,7 +678,7 @@ pub(crate) fn convert_clip_path_elements(
         if let Some(g) = convert_group(node, state, false, cache, parent, &|cache, g| {
             convert_clip_path_elements_impl(tag_name, node, state, cache, g);
         }) {
-            parent.children.push(Node::Group(Box::new(g)));
+            cache.push(parent, Node::Group(Box::new(g)));
         }
     }
 }
@@ -935,30 +980,35 @@ fn convert_path(
 
     match (raw_paint_order.order, marker) {
         ([PaintOrderKind::Markers, _, _], Some(markers_node)) => {
-            parent.children.push(Node::Group(Box::new(markers_node)));
-            parent.children.push(Node::Path(Box::new(path.clone())));
+            cache.push(parent, Node::Group(Box::new(markers_node)));
+            cache.push(parent, Node::Path(Box::new(path.clone())));
         }
         ([first, PaintOrderKind::Markers, last], Some(markers_node)) => {
-            append_single_paint_path(first, &path, parent);
-            parent.children.push(Node::Group(Box::new(markers_node)));
-            append_single_paint_path(last, &path, parent);
+            append_single_paint_path(first, &path, cache, parent);
+            cache.push(parent, Node::Group(Box::new(markers_node)));
+            append_single_paint_path(last, &path, cache, parent);
         }
         ([_, _, PaintOrderKind::Markers], Some(markers_node)) => {
-            parent.children.push(Node::Path(Box::new(path.clone())));
-            parent.children.push(Node::Group(Box::new(markers_node)));
+            cache.push(parent, Node::Path(Box::new(path.clone())));
+            cache.push(parent, Node::Group(Box::new(markers_node)));
         }
-        _ => parent.children.push(Node::Path(Box::new(path.clone()))),
+        _ => cache.push(parent, Node::Path(Box::new(path.clone()))),
     }
 }
 
-fn append_single_paint_path(paint_order_kind: PaintOrderKind, path: &Path, parent: &mut Group) {
+fn append_single_paint_path(
+    paint_order_kind: PaintOrderKind,
+    path: &Path,
+    cache: &Cache,
+    parent: &mut Group,
+) {
     match paint_order_kind {
         PaintOrderKind::Fill => {
             if path.fill.is_some() {
                 let mut fill_path = path.clone();
                 fill_path.stroke = None;
                 fill_path.id = Box::default();
-                parent.children.push(Node::Path(Box::new(fill_path)));
+                cache.push(parent, Node::Path(Box::new(fill_path)));
             }
         }
         PaintOrderKind::Stroke => {
@@ -966,7 +1016,7 @@ fn append_single_paint_path(paint_order_kind: PaintOrderKind, path: &Path, paren
                 let mut stroke_path = path.clone();
                 stroke_path.fill = None;
                 stroke_path.id = Box::default();
-                parent.children.push(Node::Path(Box::new(stroke_path)));
+                cache.push(parent, Node::Path(Box::new(stroke_path)));
             }
         }
         _ => {}

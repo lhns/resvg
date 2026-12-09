@@ -253,6 +253,13 @@ fn convert_url(
     }
     let id_copy = id.get().to_string();
 
+    cache.charge(
+        std::mem::size_of::<Filter>()
+            + 64
+            + 2 * id_copy.len()
+            // Each primitive, with its slack in the vector and its result's name.
+            + primitives.len() * (2 * std::mem::size_of::<Primitive>() + 64),
+    );
     let filter = Arc::new(Filter {
         id,
         rect,

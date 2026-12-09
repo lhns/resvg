@@ -81,7 +81,9 @@ pub(crate) fn convert(
     converter::convert_clip_path_elements(node, &clip_state, cache, &mut clip.root);
 
     if clip.root.has_children() {
+        cache.charge(std::mem::size_of::<ClipPath>() + 64 + 2 * clip.id.get().len());
         let clip = Arc::new(clip);
+
         cache.clip_paths.insert(id_copy, clip.clone());
         Some(clip)
     } else {

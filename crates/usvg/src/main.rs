@@ -432,6 +432,7 @@ fn process(args: Args) -> Result<(), String> {
         font_resolver: usvg::FontResolver::default(),
         fontdb: Arc::new(fontdb),
         max_depth: usvg::DEFAULT_MAX_DEPTH,
+        budget: None,
         style_sheet,
     };
 

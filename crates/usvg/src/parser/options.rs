@@ -1,12 +1,11 @@
 // Copyright 2018 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-#[cfg(feature = "text")]
 use std::sync::Arc;
 
 #[cfg(feature = "text")]
 use crate::FontResolver;
-use crate::{ImageHrefResolver, ImageRendering, ShapeRendering, Size, TextRendering};
+use crate::{Budget, ImageHrefResolver, ImageRendering, ShapeRendering, Size, TextRendering};
 
 /// The default nesting limit when parsing.
 pub const DEFAULT_MAX_DEPTH: u32 = 1024;
@@ -105,6 +104,11 @@ pub struct Options<'a> {
     /// The maximum nesting allowed while parsing. If this limit is exceeded,
     /// the parser will return an error.
     pub max_depth: u32,
+
+    /// A limit on what the conversion builds, shared with nested SVG images.
+    ///
+    /// `None` (the default): no limit beyond the parser's own.
+    pub budget: Option<Arc<Budget>>,
 }
 
 impl Default for Options<'_> {
@@ -127,6 +131,7 @@ impl Default for Options<'_> {
             fontdb: Arc::new(fontdb::Database::new()),
             style_sheet: None,
             max_depth: DEFAULT_MAX_DEPTH,
+            budget: None,
         }
     }
 }

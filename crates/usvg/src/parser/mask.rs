@@ -138,7 +138,7 @@ pub(crate) fn convert(
     }
 
     if let Some(subroot) = subroot {
-        mask.root.children.push(Node::Group(Box::new(subroot)));
+        cache.push(&mut mask.root, Node::Group(Box::new(subroot)));
     }
 
     super::paint_server::update_paint_servers(
@@ -149,6 +149,7 @@ pub(crate) fn convert(
         cache,
     );
 
+    cache.charge(std::mem::size_of::<Mask>() + 64 + 2 * mask.id.get().len());
     let mask = Arc::new(mask);
     cache.masks.insert(id_copy, mask.clone());
     Some(mask)

@@ -239,7 +239,7 @@ pub(crate) fn convert_inner(
 
     let mut g = Group::empty();
     g.id = id;
-    g.children.push(Node::Image(Box::new(Image {
+    let image = Node::Image(Box::new(Image {
         id: String::new(),
         visible,
         size: actual_size,
@@ -247,7 +247,9 @@ pub(crate) fn convert_inner(
         kind,
         abs_transform,
         abs_bounding_box,
-    })));
+    }));
+    cache.push(&mut g, image);
+
     g.transform = image_ts;
     g.abs_transform = abs_transform;
 
@@ -259,7 +261,7 @@ pub(crate) fn convert_inner(
         path.fill = Some(crate::Fill::default());
 
         let mut clip = ClipPath::empty(cache.gen_clip_path_id());
-        clip.root.children.push(Node::Path(Box::new(path)));
+        cache.push(&mut clip.root, Node::Path(Box::new(path)));
 
         // Clip path should not be affected by the image viewbox transform.
         // The final structure should look like:
@@ -273,7 +275,7 @@ pub(crate) fn convert_inner(
         std::mem::swap(&mut g.id, &mut g2.id);
         g2.abs_transform = parent.abs_transform;
         g2.clip_path = Some(Arc::new(clip));
-        g2.children.push(Node::Group(Box::new(g)));
+        cache.push(&mut g2, Node::Group(Box::new(g)));
 
         // With `slice`, the image is scaled to *cover* the viewport and the
         // overflow is cut away by the rectangular clip above. The bounding box
@@ -294,9 +296,9 @@ pub(crate) fn convert_inner(
         }
         g2.bounding_boxes = OnceLock::from(Box::new(bounding_boxes));
 
-        parent.children.push(Node::Group(Box::new(g2)));
+        cache.push(parent, Node::Group(Box::new(g2)));
     } else {
-        parent.children.push(Node::Group(Box::new(g)));
+        cache.push(parent, Node::Group(Box::new(g)));
     }
 
     Some(())

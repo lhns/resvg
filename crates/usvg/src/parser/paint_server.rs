@@ -210,7 +210,7 @@ fn convert_pattern(
             return None;
         }
 
-        patt.root.children.push(Node::Group(Box::new(g)));
+        cache.push(&mut patt.root, Node::Group(Box::new(g)));
     } else {
         converter::convert_children(node_with_children, state, cache, &mut patt.root);
         if !patt.root.has_children() {
@@ -834,6 +834,7 @@ fn process_context_paint(
         .pre_concat(path_transform)
         .invert()?;
 
+    cache.charge_paint_copy(paint);
     match paint {
         Paint::Color(_) => {}
         Paint::LinearGradient(lg) => {
@@ -964,6 +965,7 @@ impl Paint {
                     lg.base.transform = transform;
                     lg.base.units = Units::UserSpaceOnUse;
                 } else {
+                    cache.charge(gradient_bytes(&lg.base));
                     *lg = Arc::new(LinearGradient {
                         x1: lg.x1,
                         y1: lg.y1,
@@ -985,6 +987,7 @@ impl Paint {
                     rg.base.transform = transform;
                     rg.base.units = Units::UserSpaceOnUse;
                 } else {
+                    cache.charge(gradient_bytes(&rg.base));
                     *rg = Arc::new(RadialGradient {
                         cx: rg.cx,
                         cy: rg.cy,
@@ -1025,6 +1028,8 @@ impl Paint {
 
                     patt.content_units = Units::UserSpaceOnUse;
                 } else {
+                    cache.charge(std::mem::size_of::<Pattern>() + 2 * std::mem::size_of::<Group>());
+                    cache.charge_tree(&patt.root);
                     let mut root = if patt.content_units == Units::ObjectBoundingBox
                         && patt.view_box.is_none()
                     {
@@ -1056,6 +1061,26 @@ impl Paint {
         }
 
         Some(())
+    }
+}
+
+/// Bytes a copy of a gradient holds.
+fn gradient_bytes(base: &BaseGradient) -> usize {
+    std::mem::size_of::<RadialGradient>() + 32 + base.stops.len() * std::mem::size_of::<Stop>()
+}
+
+impl Cache<'_> {
+    /// Charges a copy of `paint` (a paint server made for one node).
+    fn charge_paint_copy(&self, paint: &Paint) {
+        match paint {
+            Paint::Color(_) => {}
+            Paint::LinearGradient(lg) => self.charge(gradient_bytes(&lg.base)),
+            Paint::RadialGradient(rg) => self.charge(gradient_bytes(&rg.base)),
+            Paint::Pattern(patt) => {
+                self.charge(std::mem::size_of::<Pattern>());
+                self.charge_tree(&patt.root);
+            }
+        }
     }
 }
 

@@ -123,7 +123,7 @@ fn resolve(
         )));
         path.fill = Some(Fill::default());
 
-        clip_path.root.children.push(Node::Path(Box::new(path)));
+        cache.push(&mut clip_path.root, Node::Path(Box::new(path)));
 
         Some(Arc::new(clip_path))
     } else {
@@ -162,6 +162,9 @@ fn resolve(
     }
 
     let draw_marker = |p: tiny_skia_path::Point, idx: usize| {
+        if cache.over_budget() {
+            return;
+        }
         let mut ts = Transform::from_translate(p.x, p.y);
 
         let angle = match convert_orientation(marker_node) {
@@ -195,7 +198,7 @@ fn resolve(
         converter::convert_children(marker_node, &marker_state, cache, &mut g);
 
         if g.has_children() {
-            parent.children.push(Node::Group(Box::new(g)));
+            cache.push(parent, Node::Group(Box::new(g)));
         }
     };
 

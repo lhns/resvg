@@ -140,11 +140,25 @@ pub(crate) fn convert(
         layouted: vec![],
     };
 
-    if text::convert(&mut text, &state.opt.font_resolver, cache).is_none() {
+    // Laying the text out holds about this much per character at its peak (glyph outlines
+    // and shaping, measured on the host): charged before, as a single `<text>` can be long.
+    const LAYOUT_BYTES_PER_CHAR: u64 = 2048;
+    let layout = LAYOUT_BYTES_PER_CHAR
+        .saturating_mul(text.chunks.iter().map(|c| c.text.len() as u64).sum::<u64>());
+    if let Some(budget) = &cache.budget {
+        if !budget.charge(0, layout) {
+            return;
+        }
+    }
+    let converted = text::convert(&mut text, &state.opt.font_resolver, cache);
+    if let Some(budget) = &cache.budget {
+        budget.refund(layout);
+    }
+    if converted.is_none() {
         return;
     }
 
-    parent.children.push(Node::Text(Box::new(text)));
+    cache.push(parent, Node::Text(Box::new(text)));
 }
 
 struct IterState {
