@@ -260,8 +260,8 @@ fn entity_expansion(text: &str) -> Option<(u64, u64)> {
         let rest = &text[i..];
         if rest.starts_with(']') {
             break i + 1;
-        } else if rest.starts_with("<!--") {
-            i += 4 + rest[4..].find("-->")? + 3;
+        } else if let Some(comment) = rest.strip_prefix("<!--") {
+            i += 4 + comment.find("-->")? + 3;
         } else if rest.starts_with("<?") {
             i += rest.find("?>")? + 2;
         } else if let Some(decl) = rest.strip_prefix("<!ENTITY") {
