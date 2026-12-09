@@ -91,13 +91,24 @@ impl Budget {
     }
 
     /// What roxmltree holds for `text` while it parses: it reserves a node per `<` and an
-    /// attribute per `=` before it starts (72 B each, measured on 64-bit), wherever they are.
+    /// attribute per `=` before it starts (72 B each, measured on 64-bit), wherever they are,
+    /// and expands the DTD's entities where they are referenced (twice their length, and an
+    /// entry per `<` and `=` in them). `u64::MAX` if the entities expand to more than
+    /// [`Budget::MAX_ENTITY_BYTES`] or the DTD cannot be read.
     pub fn xml_bytes(text: &str) -> u64 {
-        let marks = text.bytes().filter(|&b| b == b'<' || b == b'=').count() as u64;
-        80u64
-            .saturating_mul(marks)
-            .saturating_add(text.len() as u64)
+        let raw = 80u64
+            .saturating_mul(marks(text))
+            .saturating_add(text.len() as u64);
+        match entity_expansion(text) {
+            Some((bytes, marks)) if bytes <= Self::MAX_ENTITY_BYTES => raw
+                .saturating_add(2 * bytes)
+                .saturating_add(80u64.saturating_mul(marks)),
+            _ => u64::MAX,
+        }
     }
+
+    /// The most a document's entities may expand to, whatever the budget.
+    pub const MAX_ENTITY_BYTES: u64 = 256 << 10;
 
     /// Charges one node, without its children (they are charged as they are added),
     /// but with a text's glyph paths. `false` once a limit is passed.
@@ -175,7 +186,12 @@ pub(crate) fn path_bytes(p: &Path) -> u64 {
 
 fn image_bytes(i: &Image) -> u64 {
     let data = match &i.kind {
-        ImageKind::JPEG(d) | ImageKind::PNG(d) | ImageKind::GIF(d) | ImageKind::WEBP(d) => d.len(),
+        // The encoded data, and its pixels at 8 B each: decoded at every paint (resvg and
+        // anyrender_svg), bitmap emoji glyphs (CBDT, sbix) included.
+        ImageKind::JPEG(d) | ImageKind::PNG(d) | ImageKind::GIF(d) | ImageKind::WEBP(d) => {
+            let px = imagesize::blob_size(d).map_or(0, |s| s.width.saturating_mul(s.height));
+            d.len().saturating_add(px.saturating_mul(8))
+        }
         // Charged as it is built (data) or by the resolver that handed it in.
         ImageKind::SVG(_) => size_of::<crate::Tree>(),
     };
@@ -209,4 +225,123 @@ fn text_bytes(t: &Text) -> u64 {
     }
     let (_, glyphs) = tree_cost(&t.flattened);
     (bytes + size_of::<Group>()) as u64 + glyphs
+}
+
+/// `<` and `=` in `s`: what roxmltree reserves an entry for.
+fn marks(s: &str) -> u64 {
+    s.bytes().filter(|&b| b == b'<' || b == b'=').count() as u64
+}
+
+/// Bytes and marks the entity references of `text` expand to, as roxmltree expands them: the
+/// first declaration of a name wins, parameter entities count as general ones, external ones
+/// are empty, references nest at most 10 deep. `None` if the internal subset cannot be read.
+fn entity_expansion(text: &str) -> Option<(u64, u64)> {
+    let Some(start) = text.find("<!DOCTYPE") else {
+        return Some((0, 0));
+    };
+    let b = text.as_bytes();
+    // To the internal subset, past quoted literals of the external id.
+    let mut i = start + 9;
+    loop {
+        match *b.get(i)? {
+            b'>' => return Some((0, 0)),
+            b'[' => break,
+            q @ (b'"' | b'\'') => i += 1 + text[i + 1..].find(q as char)?,
+            _ => {}
+        }
+        i += 1;
+    }
+    i += 1;
+    let mut entities: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let end = loop {
+        while b.get(i)?.is_ascii_whitespace() {
+            i += 1;
+        }
+        let rest = &text[i..];
+        if rest.starts_with(']') {
+            break i + 1;
+        } else if rest.starts_with("<!--") {
+            i += 4 + rest[4..].find("-->")? + 3;
+        } else if rest.starts_with("<?") {
+            i += rest.find("?>")? + 2;
+        } else if let Some(decl) = rest.strip_prefix("<!ENTITY") {
+            let decl = decl.trim_start();
+            let decl = decl.strip_prefix('%').map_or(decl, str::trim_start);
+            let name_len = decl.find(|c: char| c.is_whitespace())?;
+            let (name, def) = decl.split_at(name_len);
+            let def = def.trim_start();
+            let value = match def.as_bytes().first()? {
+                q @ (b'"' | b'\'') => &def[1..1 + def[1..].find(*q as char)?],
+                // An external entity: nothing without a resolver.
+                _ => "",
+            };
+            entities.entry(name).or_insert(value);
+            i = text.len() - def.len() + skip_decl(def)?;
+        } else if rest.starts_with("<!") {
+            i += skip_decl(rest)?;
+        } else {
+            return None;
+        }
+    };
+    let mut memo = std::collections::HashMap::new();
+    let (mut bytes, mut count) = (0u64, 0u64);
+    for name in references(&text[end..]) {
+        if entities.contains_key(name) {
+            let (b, m) = expand(name, &entities, &mut memo, 0)?;
+            bytes = bytes.saturating_add(b);
+            count = count.saturating_add(m);
+        }
+    }
+    Some((bytes, count))
+}
+
+/// Past a markup declaration (to its `>`, over quoted literals).
+fn skip_decl(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    loop {
+        match *b.get(i)? {
+            b'>' => return Some(i + 1),
+            q @ (b'"' | b'\'') => i += 1 + s[i + 1..].find(q as char)?,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// The names of the entity references `&name;` in `s` (character references left out).
+fn references(s: &str) -> impl Iterator<Item = &str> {
+    s.split('&').skip(1).filter_map(|r| {
+        let name = &r[..r.find(';')?];
+        (!name.is_empty()
+            && !name.starts_with('#')
+            && !name.contains(|c: char| c.is_whitespace() || c == '<' || c == '&'))
+        .then_some(name)
+    })
+}
+
+/// Bytes and marks entity `name` expands to; `None` past roxmltree's depth.
+fn expand<'a>(
+    name: &'a str,
+    entities: &std::collections::HashMap<&'a str, &'a str>,
+    memo: &mut std::collections::HashMap<&'a str, (u64, u64)>,
+    depth: u32,
+) -> Option<(u64, u64)> {
+    if let Some(&r) = memo.get(name) {
+        return Some(r);
+    }
+    if depth > 10 {
+        return None;
+    }
+    let value = entities[name];
+    let (mut bytes, mut count) = (value.len() as u64, marks(value));
+    for r in references(value) {
+        if entities.contains_key(r) {
+            let (b, m) = expand(r, entities, memo, depth + 1)?;
+            bytes = bytes.saturating_add(b);
+            count = count.saturating_add(m);
+        }
+    }
+    memo.insert(name, (bytes, count));
+    Some((bytes, count))
 }

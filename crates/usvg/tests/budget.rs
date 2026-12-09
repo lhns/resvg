@@ -172,6 +172,53 @@ fn a_nested_xml_tree_is_charged_before_it_is_parsed() {
     assert!(over(&text));
 }
 
+#[test]
+fn entities_are_charged_as_they_expand() {
+    // 10 KB, referenced 100 times in an entity that is referenced 20 times: 20 MB of text.
+    let a0 = "A".repeat(10_000);
+    let a1 = "&a0;".repeat(100);
+    let dtd = |decls: &str| format!("<!DOCTYPE svg [{decls}]>");
+    let body = format!("{HEAD}<desc>{}</desc></svg>", "&a1;".repeat(20));
+    let text = format!(
+        "{}{body}",
+        dtd(&format!("<!ENTITY a0 \"{a0}\"><!ENTITY a1 '{a1}'>"))
+    );
+    assert_eq!(Budget::xml_bytes(&text), u64::MAX);
+    assert!(over(&text));
+    // The first declaration wins in roxmltree: a later small one does not hide it.
+    let text = format!(
+        "{}{body}",
+        dtd(&format!(
+            "<!ENTITY a0 '{a0}'><!ENTITY a0 'x'><!ENTITY a1 '{a1}'>"
+        ))
+    );
+    assert_eq!(Budget::xml_bytes(&text), u64::MAX);
+    // Elements in entities: an entry each.
+    let text = format!(
+        "{}{HEAD}<defs>&b1;</defs></svg>",
+        dtd(&format!(
+            "<!ENTITY b0 '{}'><!ENTITY b1 '{}'>",
+            "<g/>".repeat(100),
+            "&b0;".repeat(100)
+        ))
+    );
+    assert!(Budget::xml_bytes(&text) > 80 * 10_000);
+    // A DTD that cannot be read is not bounded.
+    assert_eq!(
+        Budget::xml_bytes(&format!("<!DOCTYPE svg [<!ENTITY a0 'x>{HEAD}</svg>")),
+        u64::MAX
+    );
+    // Illustrator's namespace entities: small, parsed.
+    let text = format!(
+        "{}<svg xmlns='&ns_svg;' width='20' height='20'><rect width='1' height='1'/></svg>",
+        dtd(
+            "<!ENTITY ns_svg \"http://www.w3.org/2000/svg\"><!ENTITY ns_flows \"http://ns.adobe.com/Flows/1.0/\">"
+        )
+    );
+    assert!(Budget::xml_bytes(&text) < 4096);
+    assert!(parse(&text, Some(budget())).is_ok());
+}
+
 fn base64(data: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
