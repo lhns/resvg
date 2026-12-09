@@ -163,6 +163,15 @@ fn a_nested_svgz_image_is_decompressed_within_the_budget() {
     ));
 }
 
+#[test]
+fn a_nested_xml_tree_is_charged_before_it_is_parsed() {
+    // roxmltree reserves a node per `<` and an attribute per `=`, even in a comment.
+    let inner = svg(&format!("<!--{}-->", "=".repeat(1 << 20)));
+    let href = format!("data:image/svg+xml;base64,{}", base64(inner.as_bytes()));
+    let text = svg(&format!("<image width='9' height='9' href='{href}'/>"));
+    assert!(over(&text));
+}
+
 fn base64(data: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

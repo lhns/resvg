@@ -78,8 +78,9 @@ impl Budget {
         !self.exceeded()
     }
 
-    /// Gives back `bytes` that are no longer held. The peak stays.
-    pub(crate) fn refund(&self, bytes: u64) {
+    /// Gives back `bytes` that are no longer held (charged with [`Budget::charge`]). The
+    /// peak stays.
+    pub fn refund(&self, bytes: u64) {
         let mut held = self.bytes.load(Relaxed);
         while let Err(now) =
             self.bytes
@@ -87,6 +88,15 @@ impl Budget {
         {
             held = now;
         }
+    }
+
+    /// What roxmltree holds for `text` while it parses: it reserves a node per `<` and an
+    /// attribute per `=` before it starts (72 B each, measured on 64-bit), wherever they are.
+    pub fn xml_bytes(text: &str) -> u64 {
+        let marks = text.bytes().filter(|&b| b == b'<' || b == b'=').count() as u64;
+        80u64
+            .saturating_mul(marks)
+            .saturating_add(text.len() as u64)
     }
 
     /// Charges one node, without its children (they are charged as they are added),

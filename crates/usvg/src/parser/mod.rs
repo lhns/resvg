@@ -172,9 +172,9 @@ impl crate::Tree {
             ..Default::default()
         };
 
-        // The XML tree, charged while it is held: up to this many bytes per byte of source.
-        const XML_BYTE: u64 = 16;
-        let xml_bytes = XML_BYTE.saturating_mul(text.len() as u64);
+        // The XML tree, charged while it is held.
+        let xml_bytes = Budget::xml_bytes(text);
+
         if let Some(budget) = &opt.budget {
             if !budget.charge(0, xml_bytes) {
                 return Err(Error::ElementsLimitReached);
