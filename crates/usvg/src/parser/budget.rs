@@ -232,60 +232,137 @@ fn marks(s: &str) -> u64 {
     s.bytes().filter(|&b| b == b'<' || b == b'=').count() as u64
 }
 
-/// Bytes and marks the entity references of `text` expand to, as roxmltree expands them: the
-/// first declaration of a name wins, parameter entities count as general ones, external ones
-/// are empty, references nest at most 10 deep. `None` if the internal subset cannot be read.
+/// Bytes and marks the entity references of `text` expand to, as roxmltree expands them:
+/// parameter entities count as general ones, external ones are empty, references nest at most
+/// 10 deep. Conservative where readers could differ: of two declarations of a name, the larger;
+/// each character reference in a value is an entry (it may be a `<` or `=`). `None` (not
+/// bounded) for a DOCTYPE this strict scan cannot read fully, a parameter entity reference in
+/// the internal subset, or a second DOCTYPE.
 fn entity_expansion(text: &str) -> Option<(u64, u64)> {
-    let Some(start) = text.find("<!DOCTYPE") else {
-        return Some((0, 0));
-    };
     let b = text.as_bytes();
-    // To the internal subset, past quoted literals of the external id.
-    let mut i = start + 9;
+    // The prolog: byte order mark, whitespace, processing instructions (the XML declaration
+    // among them) and comments. A DOCTYPE inside one of them is not one.
+    let mut i = if text.starts_with('\u{feff}') { 3 } else { 0 };
     loop {
-        match *b.get(i)? {
-            b'>' => return Some((0, 0)),
-            b'[' => break,
-            q @ (b'"' | b'\'') => i += 1 + text[i + 1..].find(q as char)?,
-            _ => {}
-        }
-        i += 1;
-    }
-    i += 1;
-    let mut entities: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    let end = loop {
-        while b.get(i)?.is_ascii_whitespace() {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
         let rest = &text[i..];
-        if rest.starts_with(']') {
-            break i + 1;
-        } else if let Some(comment) = rest.strip_prefix("<!--") {
-            i += 4 + comment.find("-->")? + 3;
-        } else if rest.starts_with("<?") {
-            i += rest.find("?>")? + 2;
-        } else if let Some(decl) = rest.strip_prefix("<!ENTITY") {
-            let decl = decl.trim_start();
-            let decl = decl.strip_prefix('%').map_or(decl, str::trim_start);
-            let name_len = decl.find(|c: char| c.is_whitespace())?;
-            let (name, def) = decl.split_at(name_len);
-            let def = def.trim_start();
-            let value = match def.as_bytes().first()? {
-                q @ (b'"' | b'\'') => &def[1..1 + def[1..].find(*q as char)?],
-                // An external entity: nothing without a resolver.
-                _ => "",
-            };
-            entities.entry(name).or_insert(value);
-            i = text.len() - def.len() + skip_decl(def)?;
-        } else if rest.starts_with("<!") {
-            i += skip_decl(rest)?;
+        if let Some(r) = rest.strip_prefix("<?") {
+            i += 2 + r.find("?>")? + 2;
+        } else if let Some(r) = rest.strip_prefix("<!--") {
+            i += 4 + r.find("-->")? + 3;
+        } else if rest.starts_with("<!DOCTYPE") {
+            break;
         } else {
+            // No DOCTYPE: roxmltree refuses one after the root element starts.
+            return Some((0, 0));
+        }
+    }
+    i += 9;
+    // `<!DOCTYPE` S Name (S ExternalID)? S? ('[' intSubset ']' S?)? '>'
+    let spaces = |i: &mut usize| {
+        let start = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_whitespace) {
+            *i += 1;
+        }
+        *i > start
+    };
+    let quoted = |i: &mut usize| -> Option<()> {
+        let q = *b.get(*i)?;
+        if q != b'"' && q != b'\'' {
             return None;
         }
+        *i += 1 + text[*i + 1..].find(q as char)? + 1;
+        Some(())
     };
+    if !spaces(&mut i) {
+        return None;
+    }
+    while b
+        .get(i)
+        .is_some_and(|c| !c.is_ascii_whitespace() && *c != b'[' && *c != b'>')
+    {
+        i += 1;
+    }
+    spaces(&mut i);
+    if text[i..].starts_with("SYSTEM") {
+        i += 6;
+        spaces(&mut i).then_some(())?;
+        quoted(&mut i)?;
+    } else if text[i..].starts_with("PUBLIC") {
+        i += 6;
+        spaces(&mut i).then_some(())?;
+        quoted(&mut i)?;
+        spaces(&mut i).then_some(())?;
+        quoted(&mut i)?;
+    }
+    spaces(&mut i);
+    let mut entities: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    match *b.get(i)? {
+        b'>' => i += 1,
+        b'[' => {
+            i += 1;
+            loop {
+                spaces(&mut i);
+                let rest = &text[i..];
+                if rest.starts_with(']') {
+                    i += 1;
+                    spaces(&mut i);
+                    (*b.get(i)? == b'>').then_some(())?;
+                    i += 1;
+                    break;
+                } else if let Some(comment) = rest.strip_prefix("<!--") {
+                    i += 4 + comment.find("-->")? + 3;
+                } else if rest.starts_with("<?") {
+                    i += rest.find("?>")? + 2;
+                } else if rest.starts_with("<!ENTITY") {
+                    i += 8;
+                    spaces(&mut i).then_some(())?;
+                    if b.get(i) == Some(&b'%') {
+                        i += 1;
+                        spaces(&mut i).then_some(())?;
+                    }
+                    let name_start = i;
+                    while b.get(i).is_some_and(|c| !c.is_ascii_whitespace()) {
+                        i += 1;
+                    }
+                    let name = &text[name_start..i];
+                    spaces(&mut i).then_some(())?;
+                    let value =
+                        if text[i..].starts_with("SYSTEM") || text[i..].starts_with("PUBLIC") {
+                            // An external entity: nothing without a resolver.
+                            i += skip_decl(&text[i..])? - 1;
+                            ""
+                        } else {
+                            let start = i + 1;
+                            quoted(&mut i)?;
+                            &text[start..i - 1]
+                        };
+                    spaces(&mut i);
+                    (*b.get(i)? == b'>').then_some(())?;
+                    i += 1;
+                    entities.entry(name).or_default().push(value);
+                } else if rest.starts_with("<!ELEMENT")
+                    || rest.starts_with("<!ATTLIST")
+                    || rest.starts_with("<!NOTATION")
+                {
+                    i += skip_decl(rest)?;
+                } else {
+                    // A parameter entity reference, or anything else: not read.
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    let body = &text[i..];
+    if body.contains("<!DOCTYPE") {
+        return None;
+    }
     let mut memo = std::collections::HashMap::new();
     let (mut bytes, mut count) = (0u64, 0u64);
-    for name in references(&text[end..]) {
+    for name in references(body) {
         if entities.contains_key(name) {
             let (b, m) = expand(name, &entities, &mut memo, 0)?;
             bytes = bytes.saturating_add(b);
@@ -320,10 +397,11 @@ fn references(s: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Bytes and marks entity `name` expands to; `None` past roxmltree's depth.
+/// Bytes and marks entity `name` expands to (the larger of its declarations); `None` past
+/// roxmltree's depth.
 fn expand<'a>(
     name: &'a str,
-    entities: &std::collections::HashMap<&'a str, &'a str>,
+    entities: &std::collections::HashMap<&'a str, Vec<&'a str>>,
     memo: &mut std::collections::HashMap<&'a str, (u64, u64)>,
     depth: u32,
 ) -> Option<(u64, u64)> {
@@ -333,15 +411,19 @@ fn expand<'a>(
     if depth > 10 {
         return None;
     }
-    let value = entities[name];
-    let (mut bytes, mut count) = (value.len() as u64, marks(value));
-    for r in references(value) {
-        if entities.contains_key(r) {
-            let (b, m) = expand(r, entities, memo, depth + 1)?;
-            bytes = bytes.saturating_add(b);
-            count = count.saturating_add(m);
+    let mut largest = (0u64, 0u64);
+    for value in &entities[name] {
+        let char_refs = value.matches("&#").count() as u64;
+        let (mut bytes, mut count) = (value.len() as u64, marks(value) + char_refs);
+        for r in references(value) {
+            if entities.contains_key(r) {
+                let (b, m) = expand(r, entities, memo, depth + 1)?;
+                bytes = bytes.saturating_add(b);
+                count = count.saturating_add(m);
+            }
         }
+        largest = (largest.0.max(bytes), largest.1.max(count));
     }
-    memo.insert(name, (bytes, count));
-    Some((bytes, count))
+    memo.insert(name, largest);
+    Some(largest)
 }

@@ -219,6 +219,43 @@ fn entities_are_charged_as_they_expand() {
     assert!(parse(&text, Some(budget())).is_ok());
 }
 
+#[test]
+fn a_doctype_is_read_strictly() {
+    let a0 = "A".repeat(10_000);
+    let a1 = "&a0;".repeat(100);
+    let body = format!("{HEAD}<desc>{}</desc></svg>", "&a1;".repeat(20));
+    let decls = format!("<!ENTITY a0 '{a0}'><!ENTITY a1 '{a1}'>");
+    // A DOCTYPE in a prolog comment or processing instruction is not the DOCTYPE.
+    for prolog in [
+        "<!-- <!DOCTYPE x> -->",
+        "<?foo <!DOCTYPE x>?>",
+        "<?xml version='1.0'?>\n",
+    ] {
+        let text = format!("{prolog}<!DOCTYPE svg [{decls}]>{body}");
+        assert_eq!(Budget::xml_bytes(&text), u64::MAX, "{prolog}");
+    }
+    // Whitespace, an external id with `>[` in its literal.
+    for head in ["<!DOCTYPE\nsvg [", "<!DOCTYPE svg SYSTEM \"x>[\" ["] {
+        let text = format!("{head}{decls}]>{body}");
+        assert_eq!(Budget::xml_bytes(&text), u64::MAX, "{head}");
+    }
+    // A redeclaration counts at the larger of the two.
+    let text = format!("<!DOCTYPE svg [<!ENTITY a1 'x'>{decls}]>{body}");
+    assert_eq!(Budget::xml_bytes(&text), u64::MAX);
+    // Not read, so not bounded: a parameter entity reference, a second DOCTYPE.
+    let pe = format!("<!DOCTYPE svg [<!ENTITY % p \"<!ENTITY a0 'x'>\"> %p;]>{HEAD}</svg>");
+    assert_eq!(Budget::xml_bytes(&pe), u64::MAX);
+    let second = format!("<!DOCTYPE svg []><!DOCTYPE svg []>{HEAD}</svg>");
+    assert_eq!(Budget::xml_bytes(&second), u64::MAX);
+    // Character references in values may be markup: an entry each.
+    let text = format!(
+        "<!DOCTYPE svg [<!ENTITY b0 '{}'>]>{HEAD}<defs>{}</defs></svg>",
+        "&#60;g/&#62;".repeat(100),
+        "&b0;".repeat(100)
+    );
+    assert!(Budget::xml_bytes(&text) > 80 * 2 * 100 * 100);
+}
+
 fn base64(data: &[u8]) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
