@@ -563,6 +563,10 @@ pub fn update_paint_servers(
     };
 
     for child in &mut group.children {
+        // Past the budget the conversion fails: no more copies.
+        if cache.over_budget() {
+            return;
+        }
         node_to_user_coordinates(child, context_transform, context_bbox, text_bbox, cache);
     }
 }
@@ -835,6 +839,9 @@ fn process_context_paint(
         .invert()?;
 
     cache.charge_paint_copy(paint);
+    if cache.over_budget() {
+        return None;
+    }
     match paint {
         Paint::Color(_) => {}
         Paint::LinearGradient(lg) => {
@@ -966,6 +973,9 @@ impl Paint {
                     lg.base.units = Units::UserSpaceOnUse;
                 } else {
                     cache.charge(gradient_bytes(&lg.base));
+                    if cache.over_budget() {
+                        return None;
+                    }
                     *lg = Arc::new(LinearGradient {
                         x1: lg.x1,
                         y1: lg.y1,
@@ -988,6 +998,9 @@ impl Paint {
                     rg.base.units = Units::UserSpaceOnUse;
                 } else {
                     cache.charge(gradient_bytes(&rg.base));
+                    if cache.over_budget() {
+                        return None;
+                    }
                     *rg = Arc::new(RadialGradient {
                         cx: rg.cx,
                         cy: rg.cy,
@@ -1030,6 +1043,9 @@ impl Paint {
                 } else {
                     cache.charge(std::mem::size_of::<Pattern>() + 2 * std::mem::size_of::<Group>());
                     cache.charge_tree(&patt.root);
+                    if cache.over_budget() {
+                        return None;
+                    }
                     let mut root = if patt.content_units == Units::ObjectBoundingBox
                         && patt.view_box.is_none()
                     {

@@ -298,7 +298,8 @@ fn entity_expansion(text: &str) -> Option<(u64, u64)> {
         quoted(&mut i)?;
     }
     spaces(&mut i);
-    let mut entities: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    let mut entities: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::new();
     match *b.get(i)? {
         b'>' => i += 1,
         b'[' => {
@@ -342,7 +343,12 @@ fn entity_expansion(text: &str) -> Option<(u64, u64)> {
                     spaces(&mut i);
                     (*b.get(i)? == b'>').then_some(())?;
                     i += 1;
-                    entities.entry(name).or_default().push(value);
+                    // Character references are replaced when the entity is declared: `&#38;`
+                    // in a value is a reference once it is expanded.
+                    entities
+                        .entry(name)
+                        .or_default()
+                        .push(decode_char_refs(value));
                 } else if rest.starts_with("<!ELEMENT")
                     || rest.starts_with("<!ATTLIST")
                     || rest.starts_with("<!NOTATION")
@@ -401,7 +407,7 @@ fn references(s: &str) -> impl Iterator<Item = &str> {
 /// roxmltree's depth.
 fn expand<'a>(
     name: &'a str,
-    entities: &std::collections::HashMap<&'a str, Vec<&'a str>>,
+    entities: &'a std::collections::HashMap<&'a str, Vec<String>>,
     memo: &mut std::collections::HashMap<&'a str, (u64, u64)>,
     depth: u32,
 ) -> Option<(u64, u64)> {
@@ -413,8 +419,7 @@ fn expand<'a>(
     }
     let mut largest = (0u64, 0u64);
     for value in &entities[name] {
-        let char_refs = value.matches("&#").count() as u64;
-        let (mut bytes, mut count) = (value.len() as u64, marks(value) + char_refs);
+        let (mut bytes, mut count) = (value.len() as u64, marks(value));
         for r in references(value) {
             if entities.contains_key(r) {
                 let (b, m) = expand(r, entities, memo, depth + 1)?;
@@ -426,4 +431,36 @@ fn expand<'a>(
     }
     memo.insert(name, largest);
     Some(largest)
+}
+
+/// `value` with its character references (`&#38;`, `&#x26;`) replaced, as when an entity is
+/// declared. One that does not decode is kept, and counted as a mark.
+fn decode_char_refs(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(i) = rest.find("&#") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let decoded = after.find(';').and_then(|end| {
+            let digits = &after[..end];
+            let code = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => digits.parse().ok()?,
+            };
+            Some((char::from_u32(code)?, end + 1))
+        });
+        match decoded {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &after[len..];
+            }
+            None => {
+                // Not a character reference: kept as `<` would be (an entry).
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }

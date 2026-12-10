@@ -247,13 +247,47 @@ fn a_doctype_is_read_strictly() {
     assert_eq!(Budget::xml_bytes(&pe), u64::MAX);
     let second = format!("<!DOCTYPE svg []><!DOCTYPE svg []>{HEAD}</svg>");
     assert_eq!(Budget::xml_bytes(&second), u64::MAX);
+    // A character reference for `&` in a value is a reference once expanded.
+    for amp in ["&#38;", "&#x26;"] {
+        let text = format!(
+            "<!DOCTYPE svg [<!ENTITY a0 '{}'><!ENTITY a1 '{}'>]>{HEAD}<desc>{}</desc></svg>",
+            "AA".repeat(5000),
+            format!("{amp}a0;").repeat(100),
+            "&a1;".repeat(100)
+        );
+        assert_eq!(Budget::xml_bytes(&text), u64::MAX, "{amp}");
+    }
     // Character references in values may be markup: an entry each.
     let text = format!(
         "<!DOCTYPE svg [<!ENTITY b0 '{}'>]>{HEAD}<defs>{}</defs></svg>",
         "&#60;g/&#62;".repeat(100),
         "&b0;".repeat(100)
     );
-    assert!(Budget::xml_bytes(&text) > 80 * 2 * 100 * 100);
+    assert!(Budget::xml_bytes(&text) > 80 * 100 * 100);
+}
+
+#[test]
+fn gradient_copies_per_node_stop_at_the_budget() {
+    // An objectBoundingBox gradient of 4,000 stops on 4,000 nodes: a copy each (256 MB).
+    let stops: String = (0..4000)
+        .map(|i| {
+            format!(
+                "<stop offset='{}' stop-color='#{:06x}'/>",
+                i as f64 / 4000.0,
+                i * 977
+            )
+        })
+        .collect();
+    let text = svg(&format!(
+        "<defs><radialGradient id='rg'>{stops}</radialGradient></defs>{}",
+        "<rect width='9' height='9' fill='url(#rg)'/>".repeat(4000)
+    ));
+    let b = Arc::new(Budget::new(50_000, 16 << 20));
+    assert!(matches!(
+        parse(&text, Some(b.clone())),
+        Err(Error::ElementsLimitReached)
+    ));
+    assert!(b.peak() < 24 << 20, "{}", b.peak());
 }
 
 fn base64(data: &[u8]) -> String {
